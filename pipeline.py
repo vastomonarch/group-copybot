@@ -334,12 +334,16 @@ async def upload_with_progress(
     force_document: bool = False,
     thumb: str | None = None,
     on_progress: Callable[[TransferProgress], Any] | None = None,
+    reply_to: int | None = None,
 ) -> Any:
     """Upload a file using Telethon with progress tracking.
 
     Args:
         on_progress: Optional async callback invoked on each significant
             progress tick.  Used by the caller to edit a Telegram message.
+        reply_to: Optional message id to reply to — for forum groups this
+            is the topic's root message id, which lands the file in that
+            topic.  None keeps the old behaviour (no reply).
 
     Returns the sent message on success, None on failure.
     """
@@ -401,6 +405,7 @@ async def upload_with_progress(
             supports_streaming=supports_streaming,
             force_document=force_document,
             thumb=thumb,
+            reply_to=reply_to,
             progress_callback=_progress_cb,
         )
 

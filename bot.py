@@ -654,6 +654,7 @@ def _format_bot_status(state: dict) -> str:
             file_current=file_cur,
             file_total=file_total,
             start_msg=start,
+            label=state.get("label", ""),
         )
 
     # Otherwise show message-level progress
@@ -676,6 +677,7 @@ def _format_bot_status(state: dict) -> str:
         eta=eta_seconds,
         elapsed=elapsed,
         filename=filename,
+        label=state.get("label", ""),
     )
 
 
@@ -747,8 +749,12 @@ async def _refresh_bot_progress(state: dict, *, force: bool = False) -> None:
     last = state.get("progress_last_edit", 0.0)
     if not force and now - last < BOT_PROGRESS_EVERY_SEC:
         return
-    # Determine which client to use
-    edit_client = bot_client if bot_client is not None else client
+    # Determine which client to use.  .grpcopy progress lives in a message
+    # sent by the user account, so only that client can edit it.
+    if state.get("progress_via_user"):
+        edit_client = client
+    else:
+        edit_client = bot_client if bot_client is not None else client
     try:
         await edit_client.edit_message(
             chat_id,
@@ -956,17 +962,18 @@ async def _verify_uploaded(dst_entity, sent_msg, original_msg, tc: TelegramClien
 # ---------------------------------------------------------------------------
 # Re-upload helpers  (unchanged behaviour)
 # ---------------------------------------------------------------------------
-async def _reupload_text(msg, dst_entity, tc: TelegramClient | None = None):
+async def _reupload_text(msg, dst_entity, tc: TelegramClient | None = None, reply_to: int | None = None):
     if tc is None:
         tc = client
     return await tc.send_message(
         entity=dst_entity,
         message=msg.message or "",
         formatting_entities=msg.entities,
+        reply_to=reply_to,
     )
 
 
-async def _reupload_poll(msg, dst_entity, tc: TelegramClient | None = None):
+async def _reupload_poll(msg, dst_entity, tc: TelegramClient | None = None, reply_to: int | None = None):
     if tc is None:
         tc = client
     poll = msg.poll
@@ -987,10 +994,10 @@ async def _reupload_poll(msg, dst_entity, tc: TelegramClient | None = None):
         parts.append(f"  {i}. {a_text or '(empty option)'}")
     if getattr(poll, "closed", False):
         parts.append("_(Poll closed)_")
-    return await tc.send_message(dst_entity, message="\n".join(parts))
+    return await tc.send_message(dst_entity, message="\n".join(parts), reply_to=reply_to)
 
 
-async def _reupload_contact(msg, dst_entity, tc: TelegramClient | None = None):
+async def _reupload_contact(msg, dst_entity, tc: TelegramClient | None = None, reply_to: int | None = None):
     c = msg.contact
     if not c:
         return None
@@ -1007,10 +1014,10 @@ async def _reupload_contact(msg, dst_entity, tc: TelegramClient | None = None):
         lines.append(f"UserID: `{c.user_id}`")
     if tc is None:
         tc = client
-    return await tc.send_message(dst_entity, message="\n".join(lines))
+    return await tc.send_message(dst_entity, message="\n".join(lines), reply_to=reply_to)
 
 
-async def _reupload_location(msg, dst_entity, tc: TelegramClient | None = None):
+async def _reupload_location(msg, dst_entity, tc: TelegramClient | None = None, reply_to: int | None = None):
     g = msg.geo
     if not g:
         return None
@@ -1028,10 +1035,24 @@ async def _reupload_location(msg, dst_entity, tc: TelegramClient | None = None):
     text = f"📍 **Location**{live_note}\n`{lat:.6f}, {lon:.6f}`\n{maps_url}"
     if tc is None:
         tc = client
-    return await tc.send_message(dst_entity, message=text)
+    return await tc.send_message(dst_entity, message=text, reply_to=reply_to)
 
 
-async def _reupload_album(siblings_with_paths, dst_entity, state=None, tc: TelegramClient | None = None):
+def _reply_to_field(reply_to: int | None):
+    """Layer-safe value for the raw ``messages.*`` ``reply_to`` field.
+
+    Newer Telegram layers expect an ``InputReplyTo`` object; older ones take
+    a plain message id.  None stays None (no reply).
+    """
+    if reply_to is None:
+        return None
+    irt = getattr(tg_types, "InputReplyToMessage", None)
+    if irt is not None:
+        return irt(reply_to_msg_id=reply_to)
+    return reply_to
+
+
+async def _reupload_album(siblings_with_paths, dst_entity, state=None, tc: TelegramClient | None = None, reply_to: int | None = None):
     """Upload album items preserving original document attributes."""
     if not siblings_with_paths:
         return None
@@ -1128,10 +1149,25 @@ async def _reupload_album(siblings_with_paths, dst_entity, state=None, tc: Teleg
     if state:
         state["upload_phase"] = "idle"
 
-    request = tg_functions.messages.SendMultiMediaRequest(
-        entity,
-        multi_media=media_list
-    )
+    if reply_to is not None:
+        try:
+            request = tg_functions.messages.SendMultiMediaRequest(
+                entity,
+                multi_media=media_list,
+                reply_to=_reply_to_field(reply_to),
+            )
+        except TypeError:
+            # Older layers take a plain int reply_to_msg_id instead.
+            request = tg_functions.messages.SendMultiMediaRequest(
+                entity,
+                multi_media=media_list,
+                reply_to_msg_id=reply_to,
+            )
+    else:
+        request = tg_functions.messages.SendMultiMediaRequest(
+            entity,
+            multi_media=media_list
+        )
     result = await tc(request)
     random_ids = [m.random_id for m in media_list]
     return tc._get_response_message(random_ids, result, dst_entity)
@@ -1165,6 +1201,10 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
     retries = state.get("retries", 0)
     processed = 0
     bot_component = state.get("component_msg_id")  # human-account placeholder
+    # .grpcopy: post each message into this forum topic (None = no reply)
+    rt = state.get("reply_to")
+    # .grpcopy: only these ids belong to the topic currently being copied
+    topic_filter = state.get("_topic_filter")
 
     while state["current_msg_id"] <= end_id:
         loop_start = time.monotonic()
@@ -1182,6 +1222,13 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                 state["skipped"] = (state.get("skipped", 0) + 1)
                 state["current_msg_id"] = msg_id + 1
                 pass  # ponytail: resume removed
+                continue
+
+            # ----- Topic filter (.grpcopy) -----
+            # Message ids are global to the group, so a topic's id range also
+            # contains other topics' messages — skip anything not in this topic.
+            if topic_filter is not None and cur.id not in topic_filter:
+                state["current_msg_id"] = msg_id + 1
                 continue
 
             # ----- ALBUM branch -----
@@ -1213,7 +1260,7 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                 sent = None
                 for attempt in range(4):
                     try:
-                        sent = await _reupload_album(sibs_in_order, dst_entity, state=state, tc=tc)
+                        sent = await _reupload_album(sibs_in_order, dst_entity, state=state, tc=tc, reply_to=rt)
                         break
                     except (FloodWaitError, SlowModeWaitError) as e:
                         flood_waits += 1
@@ -1279,7 +1326,7 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                 sent = None
                 for attempt in range(4):
                     try:
-                        sent = await _reupload_text(cur, dst_entity, tc=tc)
+                        sent = await _reupload_text(cur, dst_entity, tc=tc, reply_to=rt)
                         break
                     except (FloodWaitError, SlowModeWaitError) as e:
                         flood_waits += 1
@@ -1303,7 +1350,7 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                 sent_after_attempt = True
 
             elif ctype == "poll":
-                sent = await _reupload_poll(cur, dst_entity, tc=tc)
+                sent = await _reupload_poll(cur, dst_entity, tc=tc, reply_to=rt)
                 if sent:
                     uploaded += 1
                     state["uploaded"] = uploaded
@@ -1315,7 +1362,7 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                 sent_after_attempt = True
 
             elif ctype == "contact":
-                if await _reupload_contact(cur, dst_entity, tc=tc):
+                if await _reupload_contact(cur, dst_entity, tc=tc, reply_to=rt):
                     uploaded += 1
                     state["uploaded"] = uploaded
                     state["uploaded_msgs"].append(msg_id)
@@ -1326,7 +1373,7 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                 sent_after_attempt = True
 
             elif ctype == "location":
-                if await _reupload_location(cur, dst_entity, tc=tc):
+                if await _reupload_location(cur, dst_entity, tc=tc, reply_to=rt):
                     uploaded += 1
                     state["uploaded"] = uploaded
                     state["uploaded_msgs"].append(msg_id)
@@ -1503,6 +1550,7 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                                 force_document=orig_mime and orig_mime.startswith("video/") and not orig_streaming,
                                 thumb=thumb_path if _part_idx == 0 else None,
                                 on_progress=_ul_on_progress,
+                                reply_to=rt,
                             )
                             break
                         except (FloodWaitError, SlowModeWaitError) as e:
@@ -1543,6 +1591,7 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                                     force_document=orig_mime and orig_mime.startswith("video/") and not orig_streaming,
                                     thumb=thumb_path if _part_idx == 0 else None,
                                     on_progress=_ul_on_progress,
+                                    reply_to=rt,
                                 )
                                 if sent and await _verify_uploaded(dst_entity, sent, cur, tc=tc):
                                     upload_ok = True
@@ -1653,6 +1702,7 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                     elapsed=elapsed,
                     filename="",
                     start_msg=start_id,
+                    label=state.get("label", ""),
                 )
                 await status_msg.edit(fail_text)
             except Exception:
@@ -1698,6 +1748,7 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                     elapsed=elapsed,
                     filename=state.get("upload_file_name", ""),
                     start_msg=start_id,
+                    label=state.get("label", ""),
                 )
                 log.debug("editing progress msg=%d chat=%s", status_msg.id, state.get("progress_chat_id"))
                 await status_msg.edit(new_text, buttons=_job_inline_buttons(job_key))
@@ -2641,6 +2692,384 @@ async def handle_del(event):
 
 
 
+# ===========================================================================
+# .grpcopy  --  Copy an entire group, topic by topic
+# ===========================================================================
+def _parse_group_ref(arg: str) -> int | None:
+    """`.grpcopy` argument → full Telegram id.
+
+    Accepts a bare id (``4366959986``), a full id (``-1004366959986``)
+    or a private link (``https://t.me/c/4366959986/12``).
+    """
+    m = PRIVATE_LINK_RE.search(arg)
+    if m:
+        return int(f"-100{m.group('channel_id')}")
+    if re.fullmatch(r"-?\d+", arg):
+        return int(arg) if arg.startswith("-100") else int(f"-100{int(arg)}")
+    return None
+
+
+async def _resolve_group(tc: TelegramClient, arg: str):
+    """Resolve the .grpcopy argument to a group entity, or None."""
+    ref = _parse_group_ref(arg)
+    if ref is None:
+        return None
+    candidates = [ref]
+    if re.fullmatch(r"-?\d+", arg):
+        candidates.append(int(arg))  # legacy basic-group ids are positive
+    for candidate in candidates:
+        try:
+            return await tc.get_entity(candidate)
+        except Exception:
+            continue
+    return None
+
+
+def _peer_id_of(entity) -> int:
+    """Full marked id (-100… for channels/megagroups, negated for chats)."""
+    return tg_utils.get_peer_id(entity)
+
+
+def _is_group_entity(entity) -> bool:
+    """True for legacy basic groups and for megagroups/gigagroups."""
+    if isinstance(entity, tg_types.Chat):
+        return True
+    if isinstance(entity, tg_types.Channel):
+        return bool(entity.megagroup or entity.gigagroup)
+    return False
+
+
+def _grpcopy_topic_of(msg, topic_set: set) -> int:
+    """Forum topic a message belongs to (1 = General)."""
+    action = getattr(msg, "action", None)
+    if action is not None and type(action).__name__ in (
+        "MessageActionTopicCreate", "MessageActionForumTopicCreated"
+    ):
+        # A topic's root message *is* the topic id.
+        return msg.id if msg.id in topic_set else 1
+    r = getattr(msg, "reply_to", None)
+    if r is not None:
+        top = getattr(r, "reply_to_top_id", None)
+        if top in topic_set:
+            return top
+        rid = getattr(r, "reply_to_msg_id", None)
+        if rid in topic_set:
+            return rid
+    return 1
+
+
+async def _scan_group_topics(tc, src_entity, topic_set, status_msg, src_title):
+    """Single read-only pass over the group: message id per topic, oldest first."""
+    last_edit = 0.0
+    for attempt in range(6):
+        topic_ids: dict[int, list[int]] = {tid: [] for tid in topic_set}
+        scanned = 0
+        try:
+            async for m in tc.iter_messages(src_entity, reverse=True):
+                scanned += 1
+                tid = _grpcopy_topic_of(m, topic_set)
+                topic_ids.setdefault(tid, []).append(m.id)
+                now = time.monotonic()
+                if scanned % 1000 == 0 and now - last_edit > 5:
+                    last_edit = now
+                    try:
+                        await status_msg.edit(
+                            f"⏳ scanning “{src_title}” — {scanned:,} messages so far …"
+                        )
+                    except Exception:
+                        pass
+            return topic_ids, scanned
+        except FloodWaitError as e:
+            log.warning(
+                "grpcopy scan flood-wait %ds (attempt %d)", e.seconds, attempt + 1
+            )
+            await _send_wait_sleep(e)
+    raise RuntimeError("scan kept hitting Telegram flood limits — try again later")
+
+
+def _grpcopy_state(job_key, src_id, dst_id, ids, reply_to, label, totals, started_at):
+    """Per-topic state dict shaped exactly like a .pvtcopydl job state."""
+    return {
+        "job_key": job_key,
+        "src": str(src_id),
+        "dst": str(dst_id),
+        "start_msg_id": ids[0],
+        "end_msg_id": ids[-1],
+        "current_msg_id": ids[0],
+        "total": ids[-1] - ids[0] + 1,
+        "downloaded": totals.get("downloaded", 0),
+        "uploaded": totals.get("uploaded", 0),
+        "skipped": totals.get("skipped", 0),
+        "errors": totals.get("errors", 0),
+        "retries": 0,
+        "flood_waits": 0,
+        "eta": ETA_NA,
+        "per_item_times": [],
+        "speed_window": [],
+        "download_speed_bps": 0.0,
+        "bytes_downloaded_total": 0,
+        "upload_phase": "idle",
+        "upload_file_name": "",
+        "upload_current": 0,
+        "upload_total": 0,
+        "upload_speed_bps": 0.0,
+        "upload_bytes_total": 0,
+        "upload_speed_window": [],
+        "uploaded_msgs": [],
+        "skipped_msgs": [],
+        "started_at": started_at,
+        "_spinner": Spinner(),
+        "_topic_filter": set(ids),   # only these ids are copied
+        "reply_to": reply_to,        # destination topic (None = no reply)
+        "label": label,              # shown in the progress dashboard
+    }
+
+
+@client.on(events.NewMessage(pattern=r"\.grpcopy(?:\s+(\S+))?"))
+async def handle_grpcopy(event):
+    if ME_ID and event.sender_id != ME_ID:
+        return  # ponytail: owner-only command
+
+    tc = client
+    arg = event.pattern_match.group(1) if event.pattern_match.lastindex else None
+    if not arg:
+        await event.respond("usage: `.grpcopy <group_id>`\nexample: `.grpcopy 4366959986`")
+        return
+
+    src_entity = await _resolve_group(tc, arg)
+    if src_entity is None:
+        await event.respond(
+            f"cannot resolve `{arg}` as a group.\n"
+            "usage: `.grpcopy <group_id>`  (e.g. `.grpcopy 4366959986`)"
+        )
+        return
+    if not _is_group_entity(src_entity):
+        await event.respond("`.grpcopy` only works on groups — channels/users are not supported.")
+        return
+
+    src_id = _peer_id_of(src_entity)
+    src_title = getattr(src_entity, "title", None) or str(src_id)
+    is_forum = bool(getattr(src_entity, "forum", False))
+    status_msg = await event.respond(f"⏳ scanning “{src_title}” …")
+
+    # 1. list the topics (forum groups only)
+    topics: list = []
+    topic_set: set = {1}
+    if is_forum:
+        try:
+            src_input = await tc.get_input_entity(src_entity)
+            topics = []
+            offset_date = offset_id = offset_topic = None
+            for _ in range(10):  # paging guard: 100 topics per request
+                resp = await tc(
+                    tg_functions.messages.GetForumTopicsRequest(
+                        peer=src_input,
+                        offset_date=offset_date,
+                        offset_id=offset_id,
+                        offset_topic=offset_topic,
+                        limit=100,
+                    )
+                )
+                batch = list(resp.topics or [])
+                topics.extend(t for t in batch if t.id not in {x.id for x in topics})
+                if len(batch) < 100:
+                    break
+                last = batch[-1]
+                offset_date, offset_id, offset_topic = last.date, last.top_message, last.id
+            topics.sort(key=lambda t: t.id)  # first → last, top → bottom
+            topic_set = {t.id for t in topics}
+            topic_set.add(1)  # General always exists on both sides
+        except Exception as e:
+            log.warning("grpcopy: topic list failed: %s", e)
+            is_forum = False
+            topics = []
+            topic_set = {1}
+
+    # 2. one pass over every message → messages per topic (oldest first)
+    try:
+        topic_ids, scanned = await _scan_group_topics(
+            tc, src_entity, topic_set, status_msg, src_title
+        )
+    except Exception as e:
+        await status_msg.edit(f"❌ scan failed: {e}")
+        return
+    if not scanned:
+        await status_msg.edit("nothing to copy — that group has no messages.")
+        return
+
+    if is_forum:
+        plan = [
+            {"id": t.id, "title": t.title, "topic": t}
+            for t in topics
+            if topic_ids.get(t.id)
+        ]
+    else:
+        plan = [{"id": 1, "title": src_title, "topic": None}] if topic_ids.get(1) else []
+    if not plan:
+        await status_msg.edit("nothing to copy — no copyable messages found.")
+        return
+
+    # 3. destination group: same name + " #OG" so it can't overlap the source
+    new_title = f"{src_title} #OG"
+    try:
+        created = await tc(
+            tg_functions.channels.CreateChannelRequest(
+                title=new_title, about="", megagroup=True, forum=is_forum
+            )
+        )
+    except Exception as e:
+        await status_msg.edit(f"❌ could not create “{new_title}”: {e}")
+        return
+    dst_entity = created.chats[0]
+    dst_id = _peer_id_of(dst_entity)
+    dst_input = tg_utils.get_input_channel(dst_entity)
+    dst_link = f"https://t.me/c/{str(dst_id).removeprefix('-100')}"
+    if is_forum and not getattr(dst_entity, "forum", False):
+        try:
+            await tc(tg_functions.channels.ToggleForumRequest(channel=dst_input, enabled=True))
+        except Exception as e:
+            log.warning("grpcopy: enabling topics on destination failed: %s", e)
+
+    # 4. recreate every non-empty topic (identical title + icon)
+    dst_topic_map: dict[int, int | None] = {}
+    if is_forum:
+        await status_msg.edit(
+            f"🆕 created “{new_title}” — {dst_link}\n"
+            f"recreating {sum(1 for p in plan if p['id'] != 1)} topic(s) …"
+        )
+        for p in plan:
+            if p["id"] == 1:
+                dst_topic_map[1] = 1  # General is already there
+                continue
+            t = p["topic"]
+            root_id = None
+            for attempt in range(4):
+                try:
+                    r = await tc(
+                        tg_functions.messages.CreateForumTopicRequest(
+                            peer=dst_input,
+                            title=t.title,
+                            icon_color=t.icon_color,
+                            icon_emoji_id=t.icon_emoji_id,
+                        )
+                    )
+                    root_id = r.messages[0].id
+                    break
+                except (FloodWaitError, SlowModeWaitError) as e:
+                    await _send_wait_sleep(e)
+                except Exception as e:
+                    log.warning("grpcopy: creating topic %r failed: %s", t.title, e)
+                    break
+            if root_id is None:
+                p["skip"] = True
+                log.warning("grpcopy: skipping topic %r", t.title)
+            else:
+                dst_topic_map[p["id"]] = root_id
+
+    # 5. copy topic by topic, messages first → last inside each one
+    job_key = f"grp{abs(src_id)}"
+    running = ACTIVE_DL_JOBS.get(job_key)
+    if running is not None and not running.done():
+        await status_msg.edit(f"job `{job_key}` is already running.")
+        return
+
+    n_topics = sum(1 for p in plan if not p.get("skip"))
+    totals = {"downloaded": 0, "uploaded": 0, "skipped": 0, "errors": 0}
+    started_at = time.time()
+    started_topics = 0
+    await status_msg.edit(
+        f"🆕 “{new_title}” — {dst_link}\n"
+        f"copying {n_topics} topic(s) / {scanned:,} messages, first → last …",
+        buttons=_job_inline_buttons(job_key),
+    )
+
+    ACTIVE_DL_JOBS[job_key] = asyncio.current_task()
+    try:
+        for p in plan:
+            if p.get("skip"):
+                continue
+            ids = topic_ids.get(p["id"]) or []
+            if not ids:
+                continue
+            reply_to = dst_topic_map.get(p["id"]) if is_forum else None
+            if is_forum and reply_to is None:
+                continue
+
+            started_topics += 1
+            state = _grpcopy_state(
+                job_key, src_id, dst_id, ids, reply_to,
+                f"topic {started_topics}/{n_topics} · {p['title']}",
+                totals, started_at,
+            )
+            # Progress lives in this chat's status message (user account).
+            state["progress_chat_id"] = event.chat_id
+            state["progress_msg_id"] = status_msg.id
+            state["progress_via_user"] = True
+            ACTIVE_DL_STATES[job_key] = state
+            try:
+                await status_msg.edit(
+                    f"⏳ [{started_topics}/{n_topics}] “{p['title']}” "
+                    f"— {len(ids)} message(s) …",
+                    buttons=_job_inline_buttons(job_key),
+                )
+            except Exception:
+                pass
+
+            await _loop_pvtcopydl(state, src_entity, dst_entity, status_msg, tc)
+            totals = {k: state.get(k, 0) for k in totals}
+
+            if state["current_msg_id"] <= state["end_msg_id"]:
+                # _loop_pvtcopydl hard-stops on an upload failure
+                await status_msg.edit(
+                    f"❌ stopped during topic “{p['title']}” (upload failed).\n"
+                    f"“{new_title}” — {dst_link}\n"
+                    f"DL: {totals['downloaded']} · UL: {totals['uploaded']} · "
+                    f"skip: {totals['skipped']} · err: {totals['errors']}"
+                )
+                return
+    except asyncio.CancelledError:
+        log.info("grpcopy CANCEL key=%s", job_key)
+        try:
+            await status_msg.edit(
+                f"⏹ cancelled after {started_topics}/{n_topics} topic(s).\n"
+                f"“{new_title}” — {dst_link}\n"
+                f"DL: {totals['downloaded']} · UL: {totals['uploaded']} · "
+                f"skip: {totals['skipped']} · err: {totals['errors']}"
+            )
+        except Exception:
+            pass
+        raise
+    except Exception as e:
+        log.exception("grpcopy CRASH src=%s err=%s", src_id, e)
+        try:
+            await status_msg.edit(f"❌ grpcopy crashed: {e}\n“{new_title}” — {dst_link}")
+        except Exception:
+            pass
+        return
+    finally:
+        ACTIVE_DL_JOBS.pop(job_key, None)
+        ACTIVE_DL_STATES.pop(job_key, None)
+        _cleanup_job_meta(job_key)
+
+    elapsed = time.time() - started_at
+    log.info(
+        "grpcopy DONE src=%s dst=%s topics=%d scanned=%d ul=%d err=%d",
+        src_id, dst_id, n_topics, scanned, totals["uploaded"], totals["errors"],
+    )
+    try:
+        await status_msg.edit(
+            f"✅ group copy complete\n\n"
+            f"source: {src_title}\n"
+            f"destination: “{new_title}” — {dst_link}\n"
+            f"topics: {n_topics} · messages: {scanned:,}\n"
+            f"DL: {totals['downloaded']} · UL: {totals['uploaded']} · "
+            f"skip: {totals['skipped']} · err: {totals['errors']}\n"
+            f"took: {_human_eta(elapsed)}"
+        )
+    except Exception as e:
+        log.warning("grpcopy final status failed: %s", e)
+
+
 @client.on(events.NewMessage(pattern=r"\.help"))
 async def handle_help(event):
     if ME_ID and event.sender_id != ME_ID:
@@ -2656,6 +3085,10 @@ async def handle_help(event):
         "    live progress (bar / eta / speed) appears in chat.\n\n"
         ".pvtcopydlcontinue <job_key>\n"
         "    resume an interrupted .pvtcopydl job from where it left off.\n\n"
+        ".grpcopy <group_id>\n"
+        "    copy a whole group: creates “<name> #OG”, recreates every topic\n"
+        "    (same title + icon), then copies messages topic by topic,\n"
+        "    first → last.  e.g. .grpcopy 4366959986\n\n"
         ".cancel [job_key]\n"
         "    cancel a running job. no key = cancel latest.\n\n"
         ".del <start_link> <end_link>\n"

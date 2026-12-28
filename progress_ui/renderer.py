@@ -77,6 +77,7 @@ def render_copy_progress(
     file_current: int = 0,
     file_total: int = 0,
     start_msg: int = 0,
+    label: str = "",
     width: int = DEFAULT_BOX_WIDTH,
 ) -> str:
     """Render the copy/download progress dashboard.
@@ -131,6 +132,10 @@ def render_copy_progress(
     lines = [
         box_top(width),
         box_line(header, width),
+    ]
+    if label:
+        lines.append(box_line(f"▸ {label}", width))
+    lines += [
         box_line(file_line, width),
         box_separator(width),
         box_line(f"{bar}  {pct_str}", width),

@@ -135,6 +135,7 @@ All commands use `.` (dot) prefix. The bot's `/start` uses slash (standard Teleg
 | `.help` | Show all available commands |
 | `.pvtcopy <start> <end>` | Server-side copy (strips forwarded-from) |
 | `.pvtcopydl <start> <end>` | Download → Upload pipeline with live progress |
+| `.grpcopy <group_id>` | Copy an entire group: creates `<name> #OG`, recreates every topic, copies messages topic by topic |
 | `.cancel [key]` | Cancel a running copy job |
 | `.del <start_link> <end_link>` | Bulk-delete messages in range |
 | `.adest <channel_id>` | Add destination or switch to existing one |
