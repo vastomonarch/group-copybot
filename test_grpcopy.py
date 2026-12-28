@@ -102,6 +102,30 @@ def topic(tid, title, color, emoji=None):
 
 TOPICS = [topic(1, "General", 0x6fb32f), topic(7, "News", 0xe17076, 536),
           topic(12, "Movies", 0xa55ee7)]
+
+# 5b. _list_forum_topics — the REAL paging code, requests serialized for real
+#     (the offset_id=None bug showed up as struct.error only at send time)
+class PagedTC:
+    def __init__(self, pages): self.pages = list(pages); self.calls = []
+    async def __call__(self, req):
+        assert len(bytes(req)) > 0, "topic-list request must serialize"
+        self.calls.append(req)
+        class R: pass
+        r = R(); r.topics = self.pages.pop(0) if self.pages else []
+        return r
+
+page1 = [topic(i, f"T{i}", 0x111111) for i in range(1, 101)]   # full page -> must page on
+page2 = [topic(i, f"T{i}", 0x111111) for i in range(101, 104)]
+ptc = PagedTC([page1, page2])
+got_topics = asyncio.run(bot._list_forum_topics(ptc, src))
+assert [t.id for t in got_topics] == list(range(1, 104)), "paging lost/duplicated topics"
+assert len(ptc.calls) == 2
+first, second = ptc.calls
+assert first.offset_id == 0 and first.offset_topic == 0 and first.offset_date is None
+assert second.offset_topic == 100 and second.offset_id == page1[-1].top_message
+ptc2 = PagedTC([page2])
+assert len(asyncio.run(bot._list_forum_topics(ptc2, src))) == 3 and len(ptc2.calls) == 1
+print("2b. _list_forum_topics paging + serialization OK")
 MSG = {
     1:  msg(1, action=t.MessageActionChatCreate(title="g", users=[1])),
     3:  msg(3, "general one"),
@@ -141,6 +165,9 @@ class E2EClient(FakeTC):
     async def __call__(self, req):
         name = type(req).__name__
         if name == "GetForumTopicsRequest":
+            assert len(bytes(req)) > 0, "topic-list request must serialize"
+            assert req.offset_id == 0 and req.offset_topic == 0, \
+                f"first page must use int offsets, got {req.offset_id}/{req.offset_topic}"
             class R: pass
             r = R(); r.topics = list(TOPICS); return r
         if name == "CreateChannelRequest":

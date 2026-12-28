@@ -1210,6 +1210,16 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
         loop_start = time.monotonic()
         msg_id = state["current_msg_id"]
         sent_after_attempt = False
+
+        # ----- Topic filter (.grpcopy) -----
+        # Message ids are global to the group, so a topic's id range also
+        # contains other topics' messages — skip anything not in this topic
+        # BEFORE spending a fetch on it (also keeps holes in the id range
+        # from logging "MSG NOT FOUND").
+        if topic_filter is not None and msg_id not in topic_filter:
+            state["current_msg_id"] = msg_id + 1
+            continue
+
         try:
             window_lo = max(start_id, msg_id - ALBUM_WINDOW)
             window_hi = min(end_id, msg_id + ALBUM_WINDOW)
@@ -1218,17 +1228,18 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
             fetched_list = fetched if isinstance(fetched, list) else [fetched]
             cur = next((m for m in fetched_list if m is not None and m.id == msg_id), None)
             if cur is None:
-                log.info("MSG NOT FOUND msg=%d - skipping", msg_id)
+                # Window fetch can come back empty even for a message the
+                # scan just saw — retry with a single-id fetch before giving up.
+                single = await tc.get_messages(src_entity, ids=msg_id)
+                cur = single if getattr(single, "id", None) == msg_id else None
+            if cur is None:
+                log.warning(
+                    "MSG NOT FOUND msg=%d (window %d..%d, src=%s) - skipping",
+                    msg_id, window_lo, window_hi, state.get("src"),
+                )
                 state["skipped"] = (state.get("skipped", 0) + 1)
                 state["current_msg_id"] = msg_id + 1
                 pass  # ponytail: resume removed
-                continue
-
-            # ----- Topic filter (.grpcopy) -----
-            # Message ids are global to the group, so a topic's id range also
-            # contains other topics' messages — skip anything not in this topic.
-            if topic_filter is not None and cur.id not in topic_filter:
-                state["current_msg_id"] = msg_id + 1
                 continue
 
             # ----- ALBUM branch -----
@@ -2763,6 +2774,39 @@ def _grpcopy_topic_of(msg, topic_set: set) -> int:
     return 1
 
 
+async def _list_forum_topics(tc, entity):
+    """All forum topics of a group, first → last (oldest id first).
+
+    Pages 100 at a time.  ``offset_id``/``offset_topic`` must be plain ints:
+    passing None makes Telethon's serializer throw
+    ``struct.error: required argument is not an integer``.
+    """
+    topics = []
+    offset_date = None
+    offset_id = offset_topic = 0
+    for _ in range(10):  # paging guard: 100 topics per request
+        resp = await tc(
+            _forum_request(
+                "GetForumTopicsRequest", entity,
+                offset_date=offset_date,
+                offset_id=offset_id,
+                offset_topic=offset_topic,
+                limit=100,
+            )
+        )
+        batch = list(resp.topics or [])
+        new = [t for t in batch if t.id not in {x.id for x in topics}]
+        if not new and batch:
+            break  # server echoed the same page — stop instead of spinning
+        topics.extend(new)
+        if len(batch) < 100:
+            break
+        last = batch[-1]
+        offset_date, offset_id, offset_topic = last.date, last.top_message, last.id
+    topics.sort(key=lambda t: t.id)
+    return topics
+
+
 async def _scan_group_topics(tc, src_entity, topic_set, status_msg, src_title):
     """Single read-only pass over the group: message id per topic, oldest first."""
     last_edit = 0.0
@@ -2881,25 +2925,7 @@ async def handle_grpcopy(event):
     topic_set: set = {1}
     if is_forum:
         try:
-            topics = []
-            offset_date = offset_id = offset_topic = None
-            for _ in range(10):  # paging guard: 100 topics per request
-                resp = await tc(
-                    _forum_request(
-                        "GetForumTopicsRequest", src_entity,
-                        offset_date=offset_date,
-                        offset_id=offset_id,
-                        offset_topic=offset_topic,
-                        limit=100,
-                    )
-                )
-                batch = list(resp.topics or [])
-                topics.extend(t for t in batch if t.id not in {x.id for x in topics})
-                if len(batch) < 100:
-                    break
-                last = batch[-1]
-                offset_date, offset_id, offset_topic = last.date, last.top_message, last.id
-            topics.sort(key=lambda t: t.id)  # first → last, top → bottom
+            topics = await _list_forum_topics(tc, src_entity)
             topic_set = {t.id for t in topics}
             topic_set.add(1)  # General always exists on both sides
         except Exception as e:
@@ -2931,6 +2957,16 @@ async def handle_grpcopy(event):
     if not plan:
         await status_msg.edit("nothing to copy — no copyable messages found.")
         return
+
+    # Diagnostics: records exactly which ids the scan saw per topic, so a
+    # later "MSG NOT FOUND" cascade can be compared against the scan.
+    log.info("grpcopy scan: %d message(s) in %d topic(s), src=%s",
+             scanned, len(plan), src_id)
+    for p in plan:
+        pids = topic_ids.get(p["id"]) or []
+        if pids:
+            log.info("grpcopy plan %r: %d msg(s) ids %d..%d",
+                     p["title"], len(pids), pids[0], pids[-1])
 
     # 3. destination group: same name + " #OG" so it can't overlap the source
     new_title = f"{src_title} #OG"
