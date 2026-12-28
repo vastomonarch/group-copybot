@@ -2792,6 +2792,25 @@ async def _scan_group_topics(tc, src_entity, topic_set, status_msg, src_title):
     raise RuntimeError("scan kept hitting Telegram flood limits — try again later")
 
 
+def _forum_request(name: str, entity, **kwargs):
+    """Build a forum-topic TL request in a version-tolerant way.
+
+    Telethon moved the forum-topic methods from ``channels.*`` (taking an
+    ``InputChannel``) to ``messages.*`` (taking an ``InputPeer``) at some
+    point after 1.36 — this picks whichever the installed Telethon ships,
+    so both the declared minimum (1.36) and current (1.46) work.
+    """
+    cls = getattr(tg_functions.messages, name, None)
+    if cls is not None:
+        return cls(peer=tg_utils.get_input_peer(entity), **kwargs)
+    cls = getattr(tg_functions.channels, name, None)
+    if cls is None:
+        raise AttributeError(
+            f"Telethon has no {name} — please upgrade telethon (>=1.36)"
+        )
+    return cls(channel=tg_utils.get_input_channel(entity), **kwargs)
+
+
 def _grpcopy_state(job_key, src_id, dst_id, ids, reply_to, label, totals, started_at):
     """Per-topic state dict shaped exactly like a .pvtcopydl job state."""
     return {
@@ -2862,13 +2881,12 @@ async def handle_grpcopy(event):
     topic_set: set = {1}
     if is_forum:
         try:
-            src_input = await tc.get_input_entity(src_entity)
             topics = []
             offset_date = offset_id = offset_topic = None
             for _ in range(10):  # paging guard: 100 topics per request
                 resp = await tc(
-                    tg_functions.messages.GetForumTopicsRequest(
-                        peer=src_input,
+                    _forum_request(
+                        "GetForumTopicsRequest", src_entity,
                         offset_date=offset_date,
                         offset_id=offset_id,
                         offset_topic=offset_topic,
@@ -2951,11 +2969,11 @@ async def handle_grpcopy(event):
             for attempt in range(4):
                 try:
                     r = await tc(
-                        tg_functions.messages.CreateForumTopicRequest(
-                            peer=dst_input,
+                        _forum_request(
+                            "CreateForumTopicRequest", dst_entity,
                             title=t.title,
                             icon_color=t.icon_color,
-                            icon_emoji_id=t.icon_emoji_id,
+                            icon_emoji_id=getattr(t, "icon_emoji_id", None),
                         )
                     )
                     root_id = r.messages[0].id
