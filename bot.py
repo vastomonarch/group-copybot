@@ -1201,25 +1201,15 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
     retries = state.get("retries", 0)
     processed = 0
     bot_component = state.get("component_msg_id")  # human-account placeholder
-    # .grpcopy: post each message into this forum topic (None = no reply)
+    # .grpcopy: destination topic root to reply into (None = General/no topic)
     rt = state.get("reply_to")
-    # .grpcopy: only these ids belong to the topic currently being copied
-    topic_filter = state.get("_topic_filter")
+    # .grpcopy: source topic — range ids belonging to other topics are ignored
+    only_topic = state.get("_only_topic")
 
     while state["current_msg_id"] <= end_id:
         loop_start = time.monotonic()
         msg_id = state["current_msg_id"]
         sent_after_attempt = False
-
-        # ----- Topic filter (.grpcopy) -----
-        # Message ids are global to the group, so a topic's id range also
-        # contains other topics' messages — skip anything not in this topic
-        # BEFORE spending a fetch on it (also keeps holes in the id range
-        # from logging "MSG NOT FOUND").
-        if topic_filter is not None and msg_id not in topic_filter:
-            state["current_msg_id"] = msg_id + 1
-            continue
-
         try:
             window_lo = max(start_id, msg_id - ALBUM_WINDOW)
             window_hi = min(end_id, msg_id + ALBUM_WINDOW)
@@ -1228,8 +1218,8 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
             fetched_list = fetched if isinstance(fetched, list) else [fetched]
             cur = next((m for m in fetched_list if m is not None and m.id == msg_id), None)
             if cur is None:
-                # Window fetch can come back empty even for a message the
-                # scan just saw — retry with a single-id fetch before giving up.
+                # Window fetch can come back empty even for an id the
+                # range asked for — retry with a single-id fetch before giving up.
                 single = await tc.get_messages(src_entity, ids=msg_id)
                 cur = single if getattr(single, "id", None) == msg_id else None
             if cur is None:
@@ -1240,6 +1230,14 @@ async def _loop_pvtcopydl(state: dict, src_entity, dst_entity, status_msg, tc: T
                 state["skipped"] = (state.get("skipped", 0) + 1)
                 state["current_msg_id"] = msg_id + 1
                 pass  # ponytail: resume removed
+                continue
+
+            # ----- Topic filter (.grpcopy) -----
+            # Message ids are global: the start..end range also covers other
+            # topics' messages — ignore those (deleted ids were counted above).
+            if only_topic is not None and not _msg_in_topic(cur, only_topic):
+                state["_foreign"] = state.get("_foreign", 0) + 1
+                state["current_msg_id"] = msg_id + 1
                 continue
 
             # ----- ALBUM branch -----
@@ -2709,41 +2707,35 @@ async def handle_del(event):
 
 
 # ===========================================================================
-# .grpcopy  --  Copy an entire group, topic by topic
+# .grpcopy  --  Copy a topic's message range into another group's topic
 # ===========================================================================
-def _parse_group_ref(arg: str) -> int | None:
-    """`.grpcopy` argument → full Telegram id.
+TME_C_LINK_RE = re.compile(r"^(?:https?://)?t\.me/c/(\d+(?:/\d+)*)/?$")
 
-    Accepts a bare id (``4366959986``), a full id (``-1004366959986``)
-    or a private link (``https://t.me/c/4366959986/12``).
+
+def _parse_tme_c(link: str) -> list[int] | None:
+    """``t.me/c/<id>[/<seg>…]`` → ``[id, seg, …]``, or None if not such a link."""
+    m = TME_C_LINK_RE.fullmatch(link.strip())
+    return [int(x) for x in m.group(1).split("/")] if m else None
+
+
+def _msg_in_topic(msg, topic_id: int) -> bool:
+    """True if a fetched message belongs to the given forum topic.
+
+    Messages in a non-General topic carry a reply header whose
+    ``reply_to_top_id`` is the topic's root message id; General (1) messages
+    carry no reply header at all — or a plain reply that stays in General.
     """
-    m = PRIVATE_LINK_RE.search(arg)
-    if m:
-        return int(f"-100{m.group('channel_id')}")
-    if re.fullmatch(r"-?\d+", arg):
-        return int(arg) if arg.startswith("-100") else int(f"-100{int(arg)}")
-    return None
-
-
-async def _resolve_group(tc: TelegramClient, arg: str):
-    """Resolve the .grpcopy argument to a group entity, or None."""
-    ref = _parse_group_ref(arg)
-    if ref is None:
-        return None
-    candidates = [ref]
-    if re.fullmatch(r"-?\d+", arg):
-        candidates.append(int(arg))  # legacy basic-group ids are positive
-    for candidate in candidates:
-        try:
-            return await tc.get_entity(candidate)
-        except Exception:
-            continue
-    return None
-
-
-def _peer_id_of(entity) -> int:
-    """Full marked id (-100… for channels/megagroups, negated for chats)."""
-    return tg_utils.get_peer_id(entity)
+    if msg.id == topic_id:
+        return True  # the topic's root message itself
+    r = getattr(msg, "reply_to", None)
+    if r is None:
+        return topic_id == 1
+    top = getattr(r, "reply_to_top_id", None)
+    if top is not None:
+        return top == topic_id
+    # No thread id: a plain reply (stays in General), unless it points
+    # straight at this topic's root.
+    return topic_id == 1 or getattr(r, "reply_to_msg_id", None) == topic_id
 
 
 def _is_group_entity(entity) -> bool:
@@ -2753,25 +2745,6 @@ def _is_group_entity(entity) -> bool:
     if isinstance(entity, tg_types.Channel):
         return bool(entity.megagroup or entity.gigagroup)
     return False
-
-
-def _grpcopy_topic_of(msg, topic_set: set) -> int:
-    """Forum topic a message belongs to (1 = General)."""
-    action = getattr(msg, "action", None)
-    if action is not None and type(action).__name__ in (
-        "MessageActionTopicCreate", "MessageActionForumTopicCreated"
-    ):
-        # A topic's root message *is* the topic id.
-        return msg.id if msg.id in topic_set else 1
-    r = getattr(msg, "reply_to", None)
-    if r is not None:
-        top = getattr(r, "reply_to_top_id", None)
-        if top in topic_set:
-            return top
-        rid = getattr(r, "reply_to_msg_id", None)
-        if rid in topic_set:
-            return rid
-    return 1
 
 
 async def _list_forum_topics(tc, entity):
@@ -2807,35 +2780,6 @@ async def _list_forum_topics(tc, entity):
     return topics
 
 
-async def _scan_group_topics(tc, src_entity, topic_set, status_msg, src_title):
-    """Single read-only pass over the group: message id per topic, oldest first."""
-    last_edit = 0.0
-    for attempt in range(6):
-        topic_ids: dict[int, list[int]] = {tid: [] for tid in topic_set}
-        scanned = 0
-        try:
-            async for m in tc.iter_messages(src_entity, reverse=True):
-                scanned += 1
-                tid = _grpcopy_topic_of(m, topic_set)
-                topic_ids.setdefault(tid, []).append(m.id)
-                now = time.monotonic()
-                if scanned % 1000 == 0 and now - last_edit > 5:
-                    last_edit = now
-                    try:
-                        await status_msg.edit(
-                            f"⏳ scanning “{src_title}” — {scanned:,} messages so far …"
-                        )
-                    except Exception:
-                        pass
-            return topic_ids, scanned
-        except FloodWaitError as e:
-            log.warning(
-                "grpcopy scan flood-wait %ds (attempt %d)", e.seconds, attempt + 1
-            )
-            await _send_wait_sleep(e)
-    raise RuntimeError("scan kept hitting Telegram flood limits — try again later")
-
-
 def _forum_request(name: str, entity, **kwargs):
     """Build a forum-topic TL request in a version-tolerant way.
 
@@ -2855,16 +2799,17 @@ def _forum_request(name: str, entity, **kwargs):
     return cls(channel=tg_utils.get_input_channel(entity), **kwargs)
 
 
-def _grpcopy_state(job_key, src_id, dst_id, ids, reply_to, label, totals, started_at):
-    """Per-topic state dict shaped exactly like a .pvtcopydl job state."""
+def _grpcopy_state(job_key, src_id, dst_id, start, end, only_topic, reply_to,
+                   label, totals, started_at):
+    """State dict shaped exactly like a .pvtcopydl job state."""
     return {
         "job_key": job_key,
         "src": str(src_id),
         "dst": str(dst_id),
-        "start_msg_id": ids[0],
-        "end_msg_id": ids[-1],
-        "current_msg_id": ids[0],
-        "total": ids[-1] - ids[0] + 1,
+        "start_msg_id": start,
+        "end_msg_id": end,
+        "current_msg_id": start,
+        "total": end - start + 1,
         "downloaded": totals.get("downloaded", 0),
         "uploaded": totals.get("uploaded", 0),
         "skipped": totals.get("skipped", 0),
@@ -2887,213 +2832,186 @@ def _grpcopy_state(job_key, src_id, dst_id, ids, reply_to, label, totals, starte
         "skipped_msgs": [],
         "started_at": started_at,
         "_spinner": Spinner(),
-        "_topic_filter": set(ids),   # only these ids are copied
-        "reply_to": reply_to,        # destination topic (None = no reply)
+        "_only_topic": only_topic,   # source topic; other topics in the range are ignored
+        "reply_to": reply_to,        # destination topic root (None = General/no topic)
         "label": label,              # shown in the progress dashboard
     }
 
 
-@client.on(events.NewMessage(pattern=r"\.grpcopy(?:\s+(\S+))?"))
+GRPCOPY_USAGE = (
+    "usage:\n"
+    "`.grpcopy <first-msg-link> <last-msg-link> <dest-link>`\n\n"
+    "copies every message from the first link to the last link "
+    "(both included) into the group/topic of the last link. "
+    "Both message links must be in the **same topic**; deleted messages "
+    "are skipped.\n\n"
+    "example:\n"
+    "`.grpcopy https://t.me/c/4366959986/5681/5682 "
+    "https://t.me/c/4366959986/5681/8640 https://t.me/c/6023718302/2`"
+)
+
+
+@client.on(events.NewMessage(pattern=r"\.grpcopy(?:\s+(.*))?$"))
 async def handle_grpcopy(event):
     if ME_ID and event.sender_id != ME_ID:
         return  # ponytail: owner-only command
 
     tc = client
-    arg = event.pattern_match.group(1) if event.pattern_match.lastindex else None
-    if not arg:
-        await event.respond("usage: `.grpcopy <group_id>`\nexample: `.grpcopy 4366959986`")
+    args = (event.pattern_match.group(1) or "").split()
+    if len(args) != 3:
+        await event.respond(GRPCOPY_USAGE)
+        return
+    start_link, end_link, dst_link = args
+
+    # ---- 1. parse the three links ---------------------------------------
+    pa, pb, pd = (_parse_tme_c(x) for x in (start_link, end_link, dst_link))
+    if pa is None or pb is None:
+        await event.respond(
+            "❌ the first two arguments must be private message links "
+            "(`t.me/c/<id>/<topic>/<msg>`).\n\n" + GRPCOPY_USAGE
+        )
+        return
+    if pd is None:
+        await event.respond(
+            f"❌ cannot read the destination link `{dst_link}` — "
+            "it must be `t.me/c/<id>[/<topic>]`."
+        )
         return
 
-    src_entity = await _resolve_group(tc, arg)
-    if src_entity is None:
+    def _src_link_parts(p):
+        # <chat>/<msg> (General) or <chat>/<topic>/<msg>
+        if len(p) == 2:
+            return p[0], 1, p[1]
+        if len(p) == 3:
+            return p[0], p[1], p[2]
+        return None
+
+    sa, sb = _src_link_parts(pa), _src_link_parts(pb)
+    if sa is None or sb is None:
+        await event.respond("❌ bad message-link format.\n\n" + GRPCOPY_USAGE)
+        return
+    src_chat, src_topic, start_id = sa
+    src_chat_b, src_topic_b, end_id = sb
+
+    if src_chat != src_chat_b:
+        await event.respond("❌ the two message links are from **different groups**.")
+        return
+    if src_topic != src_topic_b:
         await event.respond(
-            f"cannot resolve `{arg}` as a group.\n"
-            "usage: `.grpcopy <group_id>`  (e.g. `.grpcopy 4366959986`)"
+            f"❌ the two message links are from **different topics** "
+            f"(topic {src_topic} vs topic {src_topic_b}).\n"
+            "both endpoints must belong to the same topic."
         )
+        return
+    if start_id > end_id:
+        await event.respond(
+            f"❌ the first link (message {start_id}) comes **after** "
+            f"the last link (message {end_id})."
+        )
+        return
+
+    dst_chat = pd[0]
+    dst_topic = pd[1] if len(pd) > 1 else None
+
+    # ---- 2. resolve both groups -----------------------------------------
+    try:
+        src_entity = await tc.get_entity(int(f"-100{src_chat}"))
+    except Exception:
+        await event.respond(f"❌ cannot resolve source group `-100{src_chat}`.")
         return
     if not _is_group_entity(src_entity):
         await event.respond("`.grpcopy` only works on groups — channels/users are not supported.")
         return
-
-    src_id = _peer_id_of(src_entity)
-    src_title = getattr(src_entity, "title", None) or str(src_id)
-    is_forum = bool(getattr(src_entity, "forum", False))
-    status_msg = await event.respond(f"⏳ scanning “{src_title}” …")
-
-    # 1. list the topics (forum groups only)
-    topics: list = []
-    topic_set: set = {1}
-    if is_forum:
-        try:
-            topics = await _list_forum_topics(tc, src_entity)
-            topic_set = {t.id for t in topics}
-            topic_set.add(1)  # General always exists on both sides
-        except Exception as e:
-            log.warning("grpcopy: topic list failed: %s", e)
-            is_forum = False
-            topics = []
-            topic_set = {1}
-
-    # 2. one pass over every message → messages per topic (oldest first)
     try:
-        topic_ids, scanned = await _scan_group_topics(
-            tc, src_entity, topic_set, status_msg, src_title
-        )
-    except Exception as e:
-        await status_msg.edit(f"❌ scan failed: {e}")
+        dst_entity = await tc.get_entity(int(f"-100{dst_chat}"))
+    except Exception:
+        await event.respond(f"❌ cannot resolve destination group `-100{dst_chat}`.")
         return
-    if not scanned:
-        await status_msg.edit("nothing to copy — that group has no messages.")
+    if not _is_group_entity(dst_entity):
+        await event.respond("❌ the destination must be a group.")
         return
 
-    if is_forum:
-        plan = [
-            {"id": t.id, "title": t.title, "topic": t}
-            for t in topics
-            if topic_ids.get(t.id)
-        ]
-    else:
-        plan = [{"id": 1, "title": src_title, "topic": None}] if topic_ids.get(1) else []
-    if not plan:
-        await status_msg.edit("nothing to copy — no copyable messages found.")
-        return
+    src_title = getattr(src_entity, "title", None) or str(src_chat)
+    dst_title = getattr(dst_entity, "title", None) or str(dst_chat)
+    src_id = int(f"-100{src_chat}")
+    dst_id = int(f"-100{dst_chat}")
 
-    # Diagnostics: records exactly which ids the scan saw per topic, so a
-    # later "MSG NOT FOUND" cascade can be compared against the scan.
-    log.info("grpcopy scan: %d message(s) in %d topic(s), src=%s",
-             scanned, len(plan), src_id)
-    for p in plan:
-        pids = topic_ids.get(p["id"]) or []
-        if pids:
-            log.info("grpcopy plan %r: %d msg(s) ids %d..%d",
-                     p["title"], len(pids), pids[0], pids[-1])
-
-    # 3. destination group: same name + " #OG" so it can't overlap the source
-    new_title = f"{src_title} #OG"
-    try:
-        created = await tc(
-            tg_functions.channels.CreateChannelRequest(
-                title=new_title, about="", megagroup=True, forum=is_forum
-            )
-        )
-    except Exception as e:
-        await status_msg.edit(f"❌ could not create “{new_title}”: {e}")
-        return
-    dst_entity = created.chats[0]
-    dst_id = _peer_id_of(dst_entity)
-    dst_input = tg_utils.get_input_channel(dst_entity)
-    dst_link = f"https://t.me/c/{str(dst_id).removeprefix('-100')}"
-    if is_forum and not getattr(dst_entity, "forum", False):
+    # ---- 3. validate the topics on both sides ---------------------------
+    src_topic_title = None
+    if src_topic != 1:
         try:
-            await tc(tg_functions.channels.ToggleForumRequest(channel=dst_input, enabled=True))
+            src_topics = await _list_forum_topics(tc, src_entity)
         except Exception as e:
-            log.warning("grpcopy: enabling topics on destination failed: %s", e)
+            await event.respond(f"❌ cannot list source topics: {e}")
+            return
+        found = next((t for t in src_topics if t.id == src_topic), None)
+        if found is None:
+            await event.respond(f"❌ topic {src_topic} does not exist in “{src_title}”.")
+            return
+        src_topic_title = found.title
 
-    # 4. recreate every non-empty topic (identical title + icon)
-    dst_topic_map: dict[int, int | None] = {}
-    if is_forum:
-        await status_msg.edit(
-            f"🆕 created “{new_title}” — {dst_link}\n"
-            f"recreating {sum(1 for p in plan if p['id'] != 1)} topic(s) …"
-        )
-        for p in plan:
-            if p["id"] == 1:
-                dst_topic_map[1] = 1  # General is already there
-                continue
-            t = p["topic"]
-            root_id = None
-            for attempt in range(4):
-                try:
-                    r = await tc(
-                        _forum_request(
-                            "CreateForumTopicRequest", dst_entity,
-                            title=t.title,
-                            icon_color=t.icon_color,
-                            icon_emoji_id=getattr(t, "icon_emoji_id", None),
-                        )
-                    )
-                    root_id = r.messages[0].id
-                    break
-                except (FloodWaitError, SlowModeWaitError) as e:
-                    await _send_wait_sleep(e)
-                except Exception as e:
-                    log.warning("grpcopy: creating topic %r failed: %s", t.title, e)
-                    break
-            if root_id is None:
-                p["skip"] = True
-                log.warning("grpcopy: skipping topic %r", t.title)
-            else:
-                dst_topic_map[p["id"]] = root_id
+    reply_to = None
+    dst_topic_title = None
+    if dst_topic and dst_topic != 1:
+        if not bool(getattr(dst_entity, "forum", False)):
+            log.warning("grpcopy: dest %s has no topics — posting to the group", dst_id)
+        else:
+            try:
+                dst_topics = await _list_forum_topics(tc, dst_entity)
+            except Exception as e:
+                await event.respond(f"❌ cannot list destination topics: {e}")
+                return
+            found = next((t for t in dst_topics if t.id == dst_topic), None)
+            if found is None:
+                await event.respond(f"❌ topic {dst_topic} does not exist in “{dst_title}”.")
+                return
+            reply_to = dst_topic      # a topic's id IS its root message id
+            dst_topic_title = found.title
 
-    # 5. copy topic by topic, messages first → last inside each one
-    job_key = f"grp{abs(src_id)}"
+    # ---- 4. state + status message --------------------------------------
+    job_key = f"grp{src_chat}"
     running = ACTIVE_DL_JOBS.get(job_key)
     if running is not None and not running.done():
-        await status_msg.edit(f"job `{job_key}` is already running.")
+        await event.respond(f"job `{job_key}` is already running.")
         return
 
-    n_topics = sum(1 for p in plan if not p.get("skip"))
-    totals = {"downloaded": 0, "uploaded": 0, "skipped": 0, "errors": 0}
-    started_at = time.time()
-    started_topics = 0
-    await status_msg.edit(
-        f"🆕 “{new_title}” — {dst_link}\n"
-        f"copying {n_topics} topic(s) / {scanned:,} messages, first → last …",
+    if reply_to:
+        dest_desc = f"topic {dst_topic} “{dst_topic_title}”"
+    elif bool(getattr(dst_entity, "forum", False)):
+        dest_desc = "General"
+    else:
+        dest_desc = "the group"
+    src_desc = f"topic “{src_topic_title}”" if src_topic_title else "General"
+
+    status_msg = await event.respond(
+        f"⏳ copying messages {start_id}..{end_id} from {src_desc}\n"
+        f"“{src_title}” → “{dst_title}” {dest_desc}\n"
+        f"{dst_link}",
         buttons=_job_inline_buttons(job_key),
     )
 
+    totals = {"downloaded": 0, "uploaded": 0, "skipped": 0, "errors": 0}
+    state = _grpcopy_state(
+        job_key, src_id, dst_id, start_id, end_id, src_topic, reply_to,
+        f"{start_id}..{end_id} → {dest_desc}", totals, time.time(),
+    )
+    # Progress lives in this chat's status message (user account).
+    state["progress_chat_id"] = event.chat_id
+    state["progress_msg_id"] = status_msg.id
+    state["progress_via_user"] = True
     ACTIVE_DL_JOBS[job_key] = asyncio.current_task()
+    ACTIVE_DL_STATES[job_key] = state
+
+    # run the copy loop over the requested range (start..end, inclusive)
     try:
-        for p in plan:
-            if p.get("skip"):
-                continue
-            ids = topic_ids.get(p["id"]) or []
-            if not ids:
-                continue
-            reply_to = dst_topic_map.get(p["id"]) if is_forum else None
-            if is_forum and reply_to is None:
-                continue
-
-            started_topics += 1
-            state = _grpcopy_state(
-                job_key, src_id, dst_id, ids, reply_to,
-                f"topic {started_topics}/{n_topics} · {p['title']}",
-                totals, started_at,
-            )
-            # Progress lives in this chat's status message (user account).
-            state["progress_chat_id"] = event.chat_id
-            state["progress_msg_id"] = status_msg.id
-            state["progress_via_user"] = True
-            ACTIVE_DL_STATES[job_key] = state
-            try:
-                await status_msg.edit(
-                    f"⏳ [{started_topics}/{n_topics}] “{p['title']}” "
-                    f"— {len(ids)} message(s) …",
-                    buttons=_job_inline_buttons(job_key),
-                )
-            except Exception:
-                pass
-
-            await _loop_pvtcopydl(state, src_entity, dst_entity, status_msg, tc)
-            totals = {k: state.get(k, 0) for k in totals}
-
-            if state["current_msg_id"] <= state["end_msg_id"]:
-                # _loop_pvtcopydl hard-stops on an upload failure
-                await status_msg.edit(
-                    f"❌ stopped during topic “{p['title']}” (upload failed).\n"
-                    f"“{new_title}” — {dst_link}\n"
-                    f"DL: {totals['downloaded']} · UL: {totals['uploaded']} · "
-                    f"skip: {totals['skipped']} · err: {totals['errors']}"
-                )
-                return
+        await _loop_pvtcopydl(state, src_entity, dst_entity, status_msg, tc)
     except asyncio.CancelledError:
         log.info("grpcopy CANCEL key=%s", job_key)
         try:
             await status_msg.edit(
-                f"⏹ cancelled after {started_topics}/{n_topics} topic(s).\n"
-                f"“{new_title}” — {dst_link}\n"
-                f"DL: {totals['downloaded']} · UL: {totals['uploaded']} · "
-                f"skip: {totals['skipped']} · err: {totals['errors']}"
+                f"⏹ cancelled at message {state.get('current_msg_id')}.\n"
+                f"DL: {state.get('downloaded', 0)} · UL: {state.get('uploaded', 0)} · "
+                f"skip: {state.get('skipped', 0)} · err: {state.get('errors', 0)}"
             )
         except Exception:
             pass
@@ -3101,7 +3019,7 @@ async def handle_grpcopy(event):
     except Exception as e:
         log.exception("grpcopy CRASH src=%s err=%s", src_id, e)
         try:
-            await status_msg.edit(f"❌ grpcopy crashed: {e}\n“{new_title}” — {dst_link}")
+            await status_msg.edit(f"❌ grpcopy crashed: {e}")
         except Exception:
             pass
         return
@@ -3110,19 +3028,35 @@ async def handle_grpcopy(event):
         ACTIVE_DL_STATES.pop(job_key, None)
         _cleanup_job_meta(job_key)
 
-    elapsed = time.time() - started_at
+    if state["current_msg_id"] <= state["end_msg_id"]:
+        # _loop_pvtcopydl hard-stops on an upload failure
+        totals = {k: state.get(k, 0)
+                  for k in ("downloaded", "uploaded", "skipped", "errors")}
+        try:
+            await status_msg.edit(
+                f"❌ stopped at message {state['current_msg_id']} (upload failed).\n"
+                f"“{src_title}” {src_desc} → “{dst_title}” {dest_desc}\n"
+                f"DL: {totals['downloaded']} · UL: {totals['uploaded']} · "
+                f"skip: {totals['skipped']} · err: {totals['errors']}"
+            )
+        except Exception:
+            pass
+        return
+
+    elapsed = time.time() - state.get("started_at", time.time())
     log.info(
-        "grpcopy DONE src=%s dst=%s topics=%d scanned=%d ul=%d err=%d",
-        src_id, dst_id, n_topics, scanned, totals["uploaded"], totals["errors"],
+        "grpcopy DONE src=%s dst=%s range=%d..%d topic=%s dl=%d ul=%d skip=%d err=%d",
+        src_id, dst_id, start_id, end_id, src_topic,
+        state.get("downloaded", 0), state.get("uploaded", 0),
+        state.get("skipped", 0), state.get("errors", 0),
     )
     try:
         await status_msg.edit(
-            f"✅ group copy complete\n\n"
-            f"source: {src_title}\n"
-            f"destination: “{new_title}” — {dst_link}\n"
-            f"topics: {n_topics} · messages: {scanned:,}\n"
-            f"DL: {totals['downloaded']} · UL: {totals['uploaded']} · "
-            f"skip: {totals['skipped']} · err: {totals['errors']}\n"
+            f"✅ copy complete\n\n"
+            f"source: “{src_title}” {src_desc} · messages {start_id}..{end_id}\n"
+            f"destination: “{dst_title}” {dest_desc}\n"
+            f"DL: {state.get('downloaded', 0)} · UL: {state.get('uploaded', 0)} · "
+            f"skip: {state.get('skipped', 0)} · err: {state.get('errors', 0)}\n"
             f"took: {_human_eta(elapsed)}"
         )
     except Exception as e:
@@ -3144,10 +3078,13 @@ async def handle_help(event):
         "    live progress (bar / eta / speed) appears in chat.\n\n"
         ".pvtcopydlcontinue <job_key>\n"
         "    resume an interrupted .pvtcopydl job from where it left off.\n\n"
-        ".grpcopy <group_id>\n"
-        "    copy a whole group: creates “<name> #OG”, recreates every topic\n"
-        "    (same title + icon), then copies messages topic by topic,\n"
-        "    first → last.  e.g. .grpcopy 4366959986\n\n"
+        ".grpcopy <first-link> <last-link> <dest-link>\n"
+        "    copy messages first→last (both included) from one topic into\n"
+        "    another group's topic. first + last must be in the same topic;\n"
+        "    deleted messages are skipped. dest-link's last segment is the\n"
+        "    destination topic id (omit it for General).\n"
+        "    e.g. .grpcopy https://t.me/c/4366959986/5681/5682 "
+        "https://t.me/c/4366959986/5681/8640 https://t.me/c/6023718302/2\n\n"
         ".cancel [job_key]\n"
         "    cancel a running job. no key = cancel latest.\n\n"
         ".del <start_link> <end_link>\n"
