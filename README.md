@@ -11,10 +11,10 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Telethon](https://img.shields.io/badge/Telethon-1.36+-purple.svg)](https://docs.telethon.dev/)
-[![GitHub Stars](https://img.shields.io/github/stars/vastomonarch/pvt-channel-copybot-v2?style=social)](https://github.com/vastomonarch/pvt-channel-copybot-v2)
-[![Last Commit](https://img.shields.io/github/last-commit/vastomonarch/pvt-channel-copybot-v2)](https://github.com/vastomonarch/pvt-channel-copybot-v2/commits)
-[![Issues](https://img.shields.io/github/issues/vastomonarch/pvt-channel-copybot-v2)](https://github.com/vastomonarch/pvt-channel-copybot-v2/issues)
-[![Status](https://img.shields.io/badge/status-stable-brightgreen.svg)](https://github.com/vastomonarch/pvt-channel-copybot-v2)
+[![GitHub Stars](https://img.shields.io/github/stars/vastomonarch/group-copybot?style=social)](https://github.com/vastomonarch/group-copybot)
+[![Last Commit](https://img.shields.io/github/last-commit/vastomonarch/group-copybot)](https://github.com/vastomonarch/group-copybot/commits)
+[![Issues](https://img.shields.io/github/issues/vastomonarch/group-copybot)](https://github.com/vastomonarch/group-copybot/issues)
+[![Status](https://img.shields.io/badge/status-stable-brightgreen.svg)](https://github.com/vastomonarch/group-copybot)
 
 </div>
 
@@ -92,7 +92,7 @@
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-username/pvt-channel-copybot-v2.git
+git clone https://github.com/vastomonarch/group-copybot.git
 cd pvt-channel-copybot-v2
 
 # Create virtual environment
@@ -263,6 +263,6 @@ This project is licensed under the MIT License — see [LICENSE](LICENSE) for de
 
 ---
 
-📦 [View Repository](https://github.com/vastomonarch/pvt-channel-copybot-v2)
+📦 [View Repository](https://github.com/vastomonarch/group-copybot)
 
 </div>

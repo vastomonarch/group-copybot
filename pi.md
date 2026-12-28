@@ -1,7 +1,7 @@
 # pvt-channel-copybot-v2 — Reference
 
 > Last updated: 2026-08-05 (commit `5d0d7a8`, branch `omega` + `main`)
-> Repo: https://github.com/vastomonarch/pvt-channel-copybot-v2
+> Repo: https://github.com/vastomonarch/group-copybot
 
 ---
 

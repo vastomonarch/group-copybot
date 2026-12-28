@@ -2159,6 +2159,11 @@ async def handle_logout(event):
     os._exit(0)
 
 
+# Where .update pulls from — pinned to an explicit URL so it works even
+# if the deployment clone's remotes are named/pointed differently.
+UPDATE_REPO_URL = "https://github.com/vastomonarch/group-copybot.git"
+
+
 @client.on(events.NewMessage(pattern=r"\.update"))
 async def handle_update(event):
     if ME_ID and event.sender_id != ME_ID:
@@ -2169,7 +2174,7 @@ async def handle_update(event):
     try:
         # Fetch latest from remote
         fetch_result = subprocess.run(
-            ["git", "fetch", "origin"],
+            ["git", "fetch", UPDATE_REPO_URL, "main"],
             capture_output=True, text=True, timeout=60,
         )
         if fetch_result.returncode != 0:
@@ -2184,7 +2189,7 @@ async def handle_update(event):
             capture_output=True, text=True, timeout=10,
         ).stdout.strip()
         remote_hash = subprocess.run(
-            ["git", "rev-parse", "origin/main"],
+            ["git", "rev-parse", "FETCH_HEAD"],
             capture_output=True, text=True, timeout=10,
         ).stdout.strip()
 
@@ -2210,7 +2215,7 @@ async def handle_update(event):
 
         # Pull update
         pull_result = subprocess.run(
-            ["git", "pull", "origin", "main"],
+            ["git", "pull", UPDATE_REPO_URL, "main"],
             capture_output=True, text=True, timeout=120,
         )
         if pull_result.returncode != 0:
